@@ -7,7 +7,16 @@ export const PHASES = ["idle", "settle", "stars", "fall", "star", "today", "cred
 export type Phase = (typeof PHASES)[number];
 export const atLeast = (phase: Phase, p: Phase) => phase !== "idle" && PHASES.indexOf(phase) >= PHASES.indexOf(p);
 
-export type CastMember = { id: number; filter: FunnyFilter; url?: string }; // url: filtrelenmiş fotoğraf (hazır değilse orijinal görünür)
+// Görsellerin hepsi showroom bilgisayarındaki yerel kopyalardır (blob URL): gösteri sırasında internet gerekmez.
+// Yerel kopya yoksa (hazırlanamadıysa) sunucudaki adrese düşülür.
+export type CastMember = {
+  id: number;
+  filter: FunnyFilter;
+  url?: string; // filtrelenmiş fotoğraf (hazır değilse orijinal görünür)
+  orig?: string; // orijinal fotoğraf
+  meme?: string; // filtrenin meme görseli
+};
+const origOf = (m: CastMember) => m.orig ?? `/photos/${m.id}`;
 
 const SPEED = 180; // jenerik kayma hızı (px/sn)
 
@@ -77,9 +86,9 @@ function Credit({ m }: { m: CastMember }) {
   return (
     <div className="credit" ref={ref}>
       <div className="merge">
-        <img className="orig" src={`/photos/${m.id}`} alt="" />
-        <img className="meme" src={m.filter.meme} alt="" />
-        <img className="result" src={m.url ?? `/photos/${m.id}`} alt="" />
+        <img className="orig" src={origOf(m)} alt="" />
+        <img className="meme" src={m.meme ?? m.filter.meme} alt="" />
+        <img className="result" src={m.url ?? origOf(m)} alt="" />
       </div>
       <div className="who">
         Funny Face <span className="muted">#{m.id}</span>
@@ -119,7 +128,7 @@ function EndGallery({ cast }: { cast: CastMember[] }) {
   const column = (side: 0 | 1) =>
     slots.map(({ cur, prev }, i) => {
       if (i % 2 !== side) return null;
-      const src = (j: number) => cast[j]!.url ?? `/photos/${cast[j]!.id}`;
+      const src = (j: number) => cast[j]!.url ?? origOf(cast[j]!);
       return (
         <div key={i} className="slot" style={{ "--i": i } as CSSProperties}>
           {prev >= 0 && <img key={`p${prev}`} className="under" src={src(prev)} alt="" />}

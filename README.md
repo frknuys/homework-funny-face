@@ -9,28 +9,24 @@ Bun, React ve MediaPipe (Google'ın yüz bulma modeli) ile yapıldı.
 | Adres | Ne işe yarar |
 | --- | --- |
 | `/camera` | Telefonla fotoğraf çekme (filtresiz önizleme) |
-| `/showroom` | Büyük ekran: fotoğraflar canlı gelir, sırayla sahneye çıkar, yörüngede döner. "Başlat" ile gösteri başlar (iki kez onay ister) |
-| `/admin` | QR kod ekranını açma/kapama, bağlı cihazlar, fotoğraf sayısı, tüm fotoğrafları silme |
+| `/showroom` | Büyük ekran: fotoğraflar canlı gelir, sırayla sahneye çıkar, yörüngede döner. "Başlat" ile gösteri başlar (iki kez onay ister). Sol üstteki QR'a basınca uzaktan taranacak kadar büyür, tekrar basınca küçülür. Sağ üstteki menü: katılma linki, bağlı cihazlar, fotoğraf sayısı, tüm fotoğrafları silme. En alttaki ince çubuk: her fotoğraf bir parça, turuncu = hazırlanıyor, beyaz = gösteriye hazır |
 
 ## Çalıştırma
 
 ```bash
 bun install
-bun dev
+bun start
 ```
 
-Sunucu `http://localhost:3000` adresinde açılır.
+Sunucu `http://localhost:3000` adresinde açılır (port `PORT` ile değiştirilebilir).
 
-Telefonun kamerası sadece HTTPS'te çalışır. Bu yüzden telefonlar bir tünel (örneğin Cloudflare Tunnel ya da ngrok) üzerinden bağlanır.
+Telefonun kamerası sadece HTTPS'te çalışır. Bu yüzden telefonlar bir tünel (örneğin Cloudflare Tunnel) üzerinden bağlanır: tüneli `http://localhost:3000` adresine yönlendir. QR kodda tünelin sabit adresinin görünmesi için proje kökünde bir `.env` dosyasına yaz:
 
-`bun dev` çalışırken tüneli `http://localhost:3001` adresine yönlendir (3000 değil). Bun'ın dev modu, localhost dışından gelen sayfa isteklerini "Host header does not match the dev server" hatasıyla engeller; 3001 aynı uygulamayı dev modu kapalı olarak sunar. `bun start` ile çalışırken tek port (3000) yeterli. QR kodda tünel adresinin görünmesi için iki yol var:
-
-- Showroom'u tünel adresinden aç.
-- Ya da sunucuyu tünel adresiyle başlat:
-
-```bash
-PUBLIC_URL=https://<tünel-adresi> bun dev
 ```
+PUBLIC_URL=https://<tünel-adresi>
+```
+
+`PUBLIC_URL` yoksa QR kod, showroom'un açıldığı adresi gösterir.
 
 ## Nasıl çalışır
 
@@ -41,6 +37,13 @@ PUBLIC_URL=https://<tünel-adresi> bun dev
   2. Kamera aşağı iner: "You are the star." … "But not today."
   3. Her kişi için fotoğraf ile meme birleşiyormuş gibi görünür ve filtrelenmiş fotoğraf çıkar.
   4. Yapımcılar ve son ekran gelir.
+
+
+### Bağlantı koparsa
+
+- Telefon: fotoğraf önce telefonda saklanır, sonra gönderilir. Bağlantı yoksa telefonda bekler ve bağlantı gelince (sayfa yenilense bile) kendiliğinden gönderilir. Aynı fotoğraf iki kez kaydedilmez.
+- Showroom: her fotoğrafın orijinali, filtrenin meme'i ve filtrelenmiş hali fotoğraf gelir gelmez bu bilgisayara indirilir/üretilir ve tarayıcının kalıcı deposuna yazılır. Sayfa yenilense de hiçbir şey yeniden işlenmez. İndirme ya da model yükleme başarısız olursa birkaç saniye sonra yeniden denenir.
+- Gösteri: sadece bu yerel kopyaları kullanır. Çubuk tamamen beyazken "Başlat"a basıldıysa, gösteri sırasında internet gitse de gösteri sonuna kadar oynar.
 
 ## Yeni filtre eklemek
 
@@ -54,8 +57,8 @@ Filtreler tekrarsız dağıtılır: tüm filtreler birer kez kullanılmadan ayn�
 
 ## Dosyalar
 
-- `src/index.ts`: sunucu (fotoğraf yükleme, WebSocket, admin komutları)
-- `src/showroom.tsx`, `src/physics.ts`: büyük ekran ve yörünge fiziği
+- `src/index.ts`: sunucu (fotoğraf yükleme, WebSocket, fotoğraf silme komutu)
+- `src/showroom.tsx`, `src/physics.ts`: büyük ekran (QR ve yönetim menüsü dahil) ve yörünge fiziği
 - `src/cinema.tsx`: gösteri ve jenerik
 - `src/filter.ts`, `src/memes/`: filtreler ve meme görselleri
-- `src/camera.tsx`, `src/admin.tsx`: telefon ve admin sayfaları
+- `src/camera.tsx`: telefon sayfası

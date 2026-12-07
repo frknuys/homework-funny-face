@@ -1,13 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { createRoot } from "react-dom/client";
 import QRCode from "qrcode";
-import type { FaceDetector } from "@mediapipe/tasks-vision";
-import { applyFilter, createDetector, pickFilter } from "./filter";
+import { applyFilter, createDetector, FILTERS, pickFilter, type Detector, type FunnyFilter } from "./filter";
+import { prepareKit } from "./kit";
+import { clearPhotos, deletePhoto, getAsset, getPhoto, putAsset, putPhoto } from "./store";
 import { Cinema, atLeast, type CastMember, type Phase } from "./cinema";
 import { Confirm } from "./confirm";
 import { launch, newBody, scatter, setFrozen, step, type Body } from "./physics";
 import { useSocket } from "./socket";
-import { SCATTER_AT, type Settings } from "./shared";
+import { MAX_PHOTOS, MIN_SHOW, SCATTER_AT, type Presence } from "./shared";
 import "./index.css";
 
 const D = 200; // bubble elementinin css boyutu (gerçek boyut scale ile ayarlanır)
@@ -36,15 +37,28 @@ const CONFIRM_STEPS = [
   { title: "Emin misin?", message: "Son kez soruyorum: gösteri şimdi başlasın mı?", ok: "Başlat" },
 ];
 
+// QR kartının (sol üstteki QR ikonuna basınca ortada açılır) ekrana oranı: yüksekliğin en fazla %58'i, genişliğin en fazla %38'i (tam ekran olmaz)
+const QR_BIG_H = 0.58;
+const QR_BIG_W = 0.38;
+
+const SESSION_KEY = "ff-session"; // yerel kayıtların ait olduğu sunucu oturumu
+const RETRY_MS = 3000; // bağlantı/model sorunu olunca yeniden deneme aralığı
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+
 function Showroom() {
   const [ids, setIds] = useState<number[]>([]);
   const [queue, setQueue] = useState<number[]>([]); // sahneye çıkmayı bekleyenler
   const [featured, setFeatured] = useState<number | null>(null); // şu an sahnede olan
   const [phase, setPhase] = useState<Phase>("idle"); // gösteri aşaması (idle = gösteri yok)
   const [confirmStep, setConfirmStep] = useState(0); // 0 = onay penceresi kapalı, 1-2 = kaçıncı soru
-  const [settings, setSettings] = useState<Settings>({ showQr: false });
   const [join, setJoin] = useState("");
   const [qr, setQr] = useState("");
+  const [qrBig, setQrBig] = useState(false); // QR kartı açık mı (sol üstteki ikonla açılır, karta basınca kapanır)
+  const [qrScale, setQrScale] = useState(1);
+  const qrCard = useRef<HTMLButtonElement>(null);
+  const [menuOpen, setMenuOpen] = useState(false); // sağ üstteki menü: yönetim paneli
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [presence, setPresence] = useState<Presence>({ camera: 0, showroom: 0 });
 
   const bubbles = useRef(new Map<number, Bubble>());
   const hidden = useRef(new Set<number>()); // sahneye çıkana kadar alanda görünmeyenler
@@ -59,38 +73,209 @@ function Showroom() {
   };
 
   // Yeni fotoğraf: filtresiz haliyle anında sıraya girer; aynı anda gelenler geliş sırasıyla tek tek sahneye çıkar.
-  // Fotoğrafı çeken kişi kendisine hangi filtrenin geleceğini görmez: filtre gösteride rastgele seçilir.
-  const detector = useRef<Promise<FaceDetector> | null>(null); // gösteride filtre uygularken yüz bulmak için
+  // Fotoğrafı çeken kişi kendisine hangi filtrenin geleceğini görmez.
   const seen = useRef(new Set<number>()); // ekrana eklenmiş ya da sırada olanlar
+
+  // ── Filtre işleme: fotoğraf gelir gelmez ──
+  // Her fotoğrafa geldiği an bir filtre atanır ve arka planda, tek tek hazırlanır: orijinali, filtrenin meme'i ve
+  // filtrelenmiş hali bu bilgisayara indirilir/üretilir. Gösteri sadece bu yerel kopyaları kullanır: "Başlat"tan sonra
+  // internet gitse bile gösteri sonuna kadar oynar. İşleme gösteri sırasında durur (animasyon akıcı kalsın).
+  // Her şey tarayıcının kalıcı deposuna da yazılır (store.ts): sayfa yenilense ya da tarayıcı kapanıp açılsa da
+  // hiçbir fotoğraf yeniden işlenmez. Bağlantı ya da model sorunu olursa iş sona atılır ve biraz sonra yeniden denenir.
+  // Alttaki ince çubuk bu işin durumunu gösterir.
+  const session = useRef<string | null>(null); // sunucunun fotoğraf oturumu (yerel kayıtlar buna göre tutulur)
+  const storeReady = useRef<Promise<unknown>>(Promise.resolve()); // oturum değişince eski kayıtların silinmesi
+  const detector = useRef<Promise<Detector> | null>(null); // yüz ve elleri bulan modeller
+  const tracked = useRef(new Set<number>()); // filtre hattına girmiş fotoğraflar
+  const assigned = useRef(new Map<number, FunnyFilter>()); // fotoğraf → atanan filtre
+  const origs = useRef(new Map<number, string>()); // fotoğraf → orijinalin yerel adresi (blob URL)
+  const results = useRef(new Map<number, string>()); // fotoğraf → filtrelenmiş halin yerel adresi (blob URL)
+  const memes = useRef(new Map<string, string>()); // meme yolu → yerel adresi (blob URL)
+  const finished = useRef(new Set<number>()); // hazır olanlar (filtreli ya da filtre uygulanamamış)
+  const jobs = useRef<number[]>([]); // hazırlanmayı bekleyenler (sırayla)
+  const working = useRef(false);
+  const phaseRef = useRef<Phase>("idle");
+  const [done, setDone] = useState<ReadonlySet<number>>(new Set()); // çubuk için: hazır olanlar
+
+  /** Sunucunun oturumu. Değiştiyse (tüm fotoğraflar silindi, numaralar 1'den başladı) eski yerel kayıtlar silinir. */
+  const setSession = (s: string) => {
+    if (session.current === s) return false;
+    const changed = session.current !== null;
+    session.current = s;
+    if (localStorage.getItem(SESSION_KEY) !== s) {
+      localStorage.setItem(SESSION_KEY, s);
+      storeReady.current = clearPhotos();
+    }
+    return changed;
+  };
+
+  /** Filtre uygulamak için gerekenler: yüz/el modelleri ve kit (çıkartmalar, kişi ayırma). Eksikse hata fırlatır. */
+  const ready = async () => {
+    try {
+      detector.current ??= createDetector();
+      const det = await detector.current;
+      await prepareKit();
+      return det;
+    } catch (e) {
+      detector.current = null; // bir dahaki denemede yeniden yüklensin
+      throw e;
+    }
+  };
+
+  const fetchBlob = async (url: string) => {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`${url} alınamadı (${res.status})`);
+    return res.blob();
+  };
+
+  /** Meme görselini yerel kopyaya çevirir (önce kalıcı depoya bakar, yoksa indirip saklar) */
+  const ensureMeme = async (path: string) => {
+    if (memes.current.has(path)) return;
+    let blob = await getAsset(path);
+    if (!blob) {
+      blob = await fetchBlob(path);
+      await putAsset(path, blob);
+    }
+    if (!memes.current.has(path)) memes.current.set(path, URL.createObjectURL(blob));
+  };
+
+  const markDone = (id: number) => {
+    finished.current.add(id);
+    setDone(prev => new Set(prev).add(id));
+  };
+
+  const work = async () => {
+    if (working.current) return;
+    working.current = true;
+    try {
+      while (jobs.current.length > 0 && phaseRef.current === "idle") {
+        const id = jobs.current.shift()!;
+        const filter = assigned.current.get(id);
+        const s = session.current;
+        if (!filter || !s || finished.current.has(id)) continue; // bu arada silindi ya da zaten hazır
+        const gone = () => assigned.current.get(id) !== filter || session.current !== s;
+        try {
+          // 1) Orijinal: kalıcı depoda yoksa sunucudan indir ve sakla
+          const rec = await getPhoto(s, id);
+          const orig = rec?.orig ?? (await fetchBlob(`/photos/${id}`));
+          if (gone()) continue;
+          if (!rec?.orig) await putPhoto({ session: s, id, filterId: filter.id, orig });
+          if (!origs.current.has(id)) origs.current.set(id, URL.createObjectURL(orig));
+
+          // 2) Filtrenin meme'i (jenerikte görünür)
+          await ensureMeme(filter.meme);
+
+          // 3) Filtrelenmiş hal: depoda varsa oradan, yoksa üret ve sakla
+          let filtered = rec?.filtered;
+          let failed = !!rec?.failed;
+          if (!filtered && !failed) {
+            const det = await ready(); // model/kit yoksa hata → tekrar denenir
+            if (gone()) continue;
+            try {
+              filtered = await applyFilter(orig, filter, det);
+            } catch (e) {
+              console.error(`#${id} için filtre uygulanamadı, gösteride filtresiz görünecek`, e);
+              failed = true; // bağlantıyla ilgisi yok: tekrar denenmez
+            }
+            if (gone()) continue;
+            await putPhoto({ session: s, id, filterId: filter.id, orig, filtered, failed });
+          }
+          if (gone()) {
+            void deletePhoto(s, id); // işlenirken silindi: kaydı da kalmasın
+            continue;
+          }
+          if (filtered && !results.current.has(id)) results.current.set(id, URL.createObjectURL(filtered));
+          markDone(id);
+          await sleep(30); // iki iş arasında ekrana nefes aldır
+        } catch (e) {
+          // Bağlantı ya da model sorunu: sona at, biraz bekle, yeniden dene (fotoğraf silinmediyse)
+          console.warn(`#${id} hazırlanamadı, ${RETRY_MS / 1000} sn sonra yeniden denenecek`, e);
+          if (!gone()) jobs.current.push(id);
+          await sleep(RETRY_MS);
+        }
+      }
+    } finally {
+      working.current = false;
+    }
+  };
+
+  /** Fotoğraf geldi: filtresi hemen atanır (sayfa yenilendiyse depodaki atama kullanılır) ve hazırlanma sırasına girer */
+  const enqueueFilter = async (id: number) => {
+    if (tracked.current.has(id)) return;
+    tracked.current.add(id);
+    await storeReady.current;
+    const s = session.current;
+    if (!s) return;
+    const rec = await getPhoto(s, id);
+    if (!tracked.current.has(id) || session.current !== s) return; // bu arada silindi
+    const filter = (rec && FILTERS.find(f => f.id === rec.filterId)) || pickFilter();
+    assigned.current.set(id, filter);
+    if (!rec) await putPhoto({ session: s, id, filterId: filter.id });
+    jobs.current.push(id);
+    void work();
+  };
+
+  const forgetFilter = (id: number) => {
+    tracked.current.delete(id);
+    assigned.current.delete(id);
+    finished.current.delete(id);
+    jobs.current = jobs.current.filter(x => x !== id);
+    for (const m of [origs.current, results.current]) {
+      const url = m.get(id);
+      if (url) URL.revokeObjectURL(url);
+      m.delete(id);
+    }
+    if (session.current) void deletePhoto(session.current, id);
+  };
 
   const addPhoto = (id: number) => {
     if (seen.current.has(id)) return;
     seen.current.add(id);
+    void enqueueFilter(id);
     ensure(id, true);
     setIds(prev => (prev.includes(id) ? prev : [...prev, id]));
     setQueue(q => (q.includes(id) ? q : [...q, id]));
   };
 
-  useSocket("showroom", m => {
-    if (m.type === "photos") {
-      m.ids.forEach(id => {
-        seen.current.add(id);
-        ensure(id, false); // ilk bağlantı: sahnesiz, direkt alanda
-      });
-      setIds(m.ids);
-    } else if (m.type === "photo") addPhoto(m.id);
-    else if (m.type === "removed") {
-      // Klasörden silinen fotoğrafları ekrandan ve simülasyondan kaldır
-      for (const id of m.ids) {
-        bubbles.current.delete(id);
-        hidden.current.delete(id);
-        seen.current.delete(id);
-      }
-      setIds(prev => prev.filter(id => !m.ids.includes(id)));
-      setQueue(q => q.filter(id => !m.ids.includes(id)));
-      setFeatured(f => (f !== null && m.ids.includes(f) ? null : f));
+  // Klasörden silinen fotoğrafları ekrandan ve simülasyondan kaldır
+  const removePhotos = (gone: number[]) => {
+    if (gone.length === 0) return;
+    for (const id of gone) {
+      bubbles.current.delete(id);
+      hidden.current.delete(id);
+      seen.current.delete(id);
+      forgetFilter(id);
     }
-    else if (m.type === "settings") setSettings(m.settings);
+    setDone(prev => new Set([...prev].filter(id => !gone.includes(id))));
+    setIds(prev => prev.filter(id => !gone.includes(id)));
+    setQueue(q => q.filter(id => !gone.includes(id)));
+    setFeatured(f => (f !== null && gone.includes(f) ? null : f));
+  };
+
+  const loaded = useRef(false); // ilk fotoğraf listesi geldi mi (sonrakiler yeniden bağlanmadır)
+  const { send, connected, quality } = useSocket("showroom", m => {
+    // Oturum değiştiyse (bağlantı yokken tüm fotoğraflar silinip numaralar 1'den başladıysa) eski fotoğrafların hepsi gider
+    if ((m.type === "photos" || m.type === "photo") && setSession(m.session)) removePhotos([...seen.current]);
+    if (m.type === "photos") {
+      if (!loaded.current) {
+        // İlk bağlantı: var olan fotoğraflar sahnesiz, direkt alanda
+        loaded.current = true;
+        m.ids.forEach(id => {
+          seen.current.add(id);
+          void enqueueFilter(id);
+          ensure(id, false);
+        });
+        setIds(m.ids);
+      } else {
+        // Yeniden bağlanma (bağlantı koptu ya da sunucu yeniden başladı): aradaki değişiklikleri sayfa yenilenmeden uygula.
+        // Bu sürede silinenler kalkar, gelenler normal yeni fotoğraf gibi sahneye çıkar.
+        removePhotos([...seen.current].filter(id => !m.ids.includes(id)));
+        m.ids.forEach(addPhoto);
+      }
+    } else if (m.type === "photo") addPhoto(m.id);
+    else if (m.type === "removed") removePhotos(m.ids);
+    else if (m.type === "presence") setPresence(m.presence);
+    else if (m.type === "info") setJoin(m.join);
   });
 
   // Ortadaki "Başlat" butonu ekranda en az 1 fotoğraf varken hep görünür (basınca gösteri başlar).
@@ -110,45 +295,28 @@ function Showroom() {
   // ── Gösteri: ortadaki butona basınca ──
   // yavaşça dur + beyazlaş → yıldız ol → aşağı düş → "You are the star." → "But not today." → jenerik
   const [cast, setCast] = useState<CastMember[]>([]);
-  const castRef = useRef(cast);
-  castRef.current = cast;
-  const showRun = useRef(0); // gösteri numarası: gösteri erken biterse arka plandaki üretim durur
 
   const startShow = () => {
-    if (phase !== "idle") return;
-    const run = ++showRun.current;
-    // Ekrandaki herkes, sırayla; her birine rastgele bir filtre (ve onun meme'i)
+    if (phase !== "idle" || shown < MIN_SHOW) return;
+    // Ekrandaki herkes, sırayla; filtreleri ve filtrelenmiş görselleri fotoğraf geldiğinde hazırlandı.
+    // Burada ağır bir iş yok: hazır olmayanlar (çubukta turuncu) gösteride filtresiz görünür.
     const members = ids
       .filter(id => !hidden.current.has(id) && bubbles.current.has(id))
       .sort((a, b) => a - b)
-      .map(id => ({ id, filter: pickFilter() }));
+      .map(id => {
+        const filter = assigned.current.get(id) ?? pickFilter();
+        return {
+          id,
+          filter,
+          url: results.current.get(id),
+          orig: origs.current.get(id),
+          meme: memes.current.get(filter.meme),
+        };
+      });
     setCast(members);
+    phaseRef.current = "settle"; // bekleyen filtre işleri hemen dursun (o an işlenen tek fotoğraf biter)
     setPhase("settle");
     setFrozen(true);
-
-    // Filtrelenmiş fotoğrafları arka planda sırayla üret (yıldız ve düşüş aşamaları sürerken)
-    (async () => {
-      let det: FaceDetector | null = null;
-      try {
-        detector.current ??= createDetector();
-        det = await detector.current;
-      } catch (e) {
-        console.error("Yüz bulma modeli yüklenemedi, fotoğraflar filtresiz gösterilecek", e);
-        detector.current = null;
-      }
-      for (const m of members) {
-        if (showRun.current !== run) return;
-        try {
-          const res = await fetch(`/photos/${m.id}`);
-          if (!res.ok) throw new Error(`fotoğraf alınamadı (${res.status})`);
-          const url = URL.createObjectURL(await applyFilter(await res.blob(), m.filter, det));
-          if (showRun.current !== run) return URL.revokeObjectURL(url);
-          setCast(c => c.map(x => (x.id === m.id ? { ...x, url } : x)));
-        } catch (e) {
-          console.error(`#${m.id} için filtre uygulanamadı`, e);
-        }
-      }
-    })();
   };
 
   // Aşamalar arası süreler (ms). "credits" jenerik bitince ilerler, "end" (son ekran) "Başa dön" butonuyla; diğerleri bu süreler sonunda.
@@ -167,13 +335,14 @@ function Showroom() {
     return () => clearTimeout(t);
   }, [phase]);
 
-  // Gösteri bitince: fotoğraflar yeniden hareketlenir, üretilen görseller bellekten atılır
+  // Gösteri bitince: fotoğraflar yeniden hareketlenir, bekleyen filtre işleri kaldığı yerden devam eder.
+  // (Filtrelenmiş görseller atılmaz: fotoğraf silinene kadar sonraki gösterilerde de kullanılır.)
   useEffect(() => {
+    phaseRef.current = phase;
     if (phase !== "idle") return;
-    showRun.current++;
     setFrozen(false);
-    castRef.current.forEach(m => m.url && URL.revokeObjectURL(m.url));
     setCast([]);
+    void work();
   }, [phase]);
 
   // Esc: onay penceresini kapat ya da gösteriyi bitir
@@ -181,6 +350,9 @@ function Showroom() {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       setConfirmStep(0); // açık onay penceresini kapat
+      setConfirmDelete(false);
+      setMenuOpen(false);
+      setQrBig(false);
       setPhase(p => (p === "idle" || p === "outro" ? p : "outro"));
     };
     addEventListener("keydown", onKey);
@@ -188,14 +360,34 @@ function Showroom() {
   }, []);
 
   useEffect(() => {
-    fetch("/api/info")
-      .then(r => r.json())
-      .then(d => setJoin(d.join));
-  }, []);
-
-  useEffect(() => {
-    if (join) QRCode.toDataURL(join, { margin: 1, width: 720 }).then(setQr);
+    // SVG: büyüyünce de keskin kalır
+    if (join)
+      QRCode.toString(join, { type: "svg", margin: 0, errorCorrectionLevel: "M", color: { dark: "#0b0b0f", light: "#ffffff" } }).then(svg =>
+        setQr(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`),
+      );
   }, [join]);
+
+  // QR kartı ekranın ortasında açılır: uzaktan taranacak kadar ama ekranı kaplamayacak kadar büyük.
+  useEffect(() => {
+    const fit = () => {
+      const el = qrCard.current;
+      if (!el) return;
+      // Kartın temel (k = 1) boyu: çizilen boy / şu anki k (offsetWidth/Height "scale"den etkilenmez)
+      const now = parseFloat(getComputedStyle(el).getPropertyValue("--k")) || 1;
+      const w = el.offsetWidth / now;
+      const h = el.offsetHeight / now;
+      const k = Math.min((innerHeight * QR_BIG_H) / h, (innerWidth * QR_BIG_W) / w);
+      setQrScale(Math.max(1, k));
+    };
+    fit();
+    addEventListener("resize", fit);
+    return () => removeEventListener("resize", fit);
+  }, [qr]);
+
+  // Gösteri başlayınca menü kapanır
+  useEffect(() => {
+    if (phase !== "idle") setMenuOpen(false);
+  }, [phase]);
 
   // Sahne sırası: bir anda tek fotoğraf çıkar, sıra uzunsa daha kısa kalır
   useEffect(() => {
@@ -258,8 +450,15 @@ function Showroom() {
         .join(" ")}
     >
       {shown > 0 && phase === "idle" && (
-        <button className="scatter" type="button" onClick={() => setConfirmStep(1)}>
-          Başlat
+        // En az MIN_SHOW (15) fotoğraf olunca basılabilir; o zamana kadar kaç fotoğraf kaldığını gösterir
+        <button className="scatter" type="button" disabled={shown < MIN_SHOW} onClick={() => setConfirmStep(1)}>
+          {shown < MIN_SHOW ? (
+            <span className="scatter-need">
+              {shown} / {MIN_SHOW}
+            </span>
+          ) : (
+            "Başlat"
+          )}
         </button>
       )}
       {confirmStep > 0 && phase === "idle" && (
@@ -288,33 +487,125 @@ function Showroom() {
         ))}
       </div>
 
-      <div className="topbar">
-        <div className="pill">
-          <span className="muted">Fotoğraf</span>
-          <b key={shown} className="bump">
-            {shown}
-          </b>
-        </div>
-        <div className="logo">Funny Face</div>
-        <div className="pill join">
-          {join && (
-            <>
-              <span className="muted">Katıl</span>
-              <b>{join.replace(/^https?:\/\//, "")}</b>
-            </>
-          )}
-        </div>
-      </div>
-
       {shown === 0 && queue.length === 0 && phase === "idle" && <div className="waiting">Fotoğraf bekleniyor</div>}
 
-      {settings.showQr && qr && phase === "idle" && (
-        <div className="qr">
-          <div className="qr-card">
-            <h2>Katıl</h2>
-            <img src={qr} alt="QR kod" />
-            <p>Kamerayı QR koda tut ve fotoğrafını çek</p>
+      {/* Sol üst: QR ikonu (menü tuşu gibi). Basınca QR kartı ortada açılır. */}
+      <button
+        type="button"
+        className={`qr-btn ${qrBig ? "open" : ""}`}
+        onClick={() => setQrBig(o => !o)}
+        disabled={!qr}
+        aria-label="QR kodu göster"
+        aria-expanded={qrBig}
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3z" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" />
+          <path d="M6 6h1v1H6zM17 6h1v1h-1zM6 17h1v1H6z" fill="currentColor" stroke="currentColor" strokeWidth="1.5" />
+          <path d="M14 14h3v3h-3zM18 18h3v3h-3zM18 14h3M14 18v3" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+        </svg>
+      </button>
+
+      {/* QR kartı: her zaman tam boyutunda çizilir (net kalsın), kapalıyken görünmez. Karta ya da dışına basınca kapanır. */}
+      {qr && <div className={`qr-backdrop ${qrBig ? "on" : ""}`} onClick={() => setQrBig(false)} />}
+      {qr && (
+        <button
+          ref={qrCard}
+          type="button"
+          className={`qr-card ${qrBig ? "open" : ""}`}
+          style={{ "--k": qrScale } as CSSProperties}
+          onClick={() => setQrBig(false)}
+          aria-label="QR kodu kapat"
+          aria-hidden={!qrBig}
+          tabIndex={qrBig ? 0 : -1}
+        >
+          <span className="qr-tile">
+            <img src={qr} alt="Katılmak için QR kod" />
+          </span>
+          <span className="qr-label">
+            <span className="qr-dot" />
+            Tara, katıl
+          </span>
+        </button>
+      )}
+
+      <button
+        type="button"
+        className={`menu-btn ${menuOpen ? "open" : ""}`}
+        onClick={() => setMenuOpen(o => !o)}
+        aria-label="Menü"
+        aria-expanded={menuOpen}
+      >
+        <span />
+        <span />
+        <span />
+      </button>
+
+      {menuOpen && (
+        <>
+          <div className="menu-backdrop" onClick={() => setMenuOpen(false)} />
+          <div className="menu-panel" role="dialog" aria-label="Yönetim">
+            <div className={`conn ${connected ? "on" : ""}`}>{connected ? "Bağlı" : "Bağlanıyor…"}</div>
+
+            <h2>Katılma linki</h2>
+            <div className="row link">
+              <span>{join ? join.replace(/^https?:\/\//, "") : "…"}</span>
+            </div>
+
+            <h2>Canlı durum</h2>
+            <div className="row">
+              <span>Kamera (telefon)</span>
+              <b>{presence.camera}</b>
+            </div>
+            <div className="row">
+              <span>Showroom ekranı</span>
+              <b>{presence.showroom}</b>
+            </div>
+            <div className="row">
+              <span>Çekilen fotoğraf</span>
+              <b>
+                {ids.length} / {MAX_PHOTOS}
+              </b>
+            </div>
+
+            <h2>Fotoğraflar</h2>
+            <button
+              className="row danger"
+              type="button"
+              disabled={!connected || ids.length === 0}
+              onClick={() => setConfirmDelete(true)}
+            >
+              Tüm fotoğrafları sil
+            </button>
           </div>
+        </>
+      )}
+
+      {confirmDelete && (
+        <Confirm
+          title="Tüm fotoğraflar silinsin mi?"
+          message="Çekilen bütün fotoğraflar kalıcı olarak silinecek. Bu geri alınamaz."
+          ok="Sil"
+          onCancel={() => setConfirmDelete(false)}
+          onOk={() => {
+            setConfirmDelete(false);
+            setMenuOpen(false);
+            send({ type: "deleteAll" });
+          }}
+        />
+      )}
+
+      {/* Filtre işleme çubuğu: her fotoğraf bir parça. Turuncu = hazırlanıyor, beyaz = hazır */}
+      {/* Bağlantı kopuk ya da çok kötüyse çubuğun tamamı mor yanıp söner (fotoğraf yokken de görünür) */}
+      {(ids.length > 0 || quality !== "good") && (
+        <div
+          className={`work-bar ${quality !== "good" ? "net-bad" : ""}`}
+          aria-label={quality !== "good" ? "İnternet bağlantısı kopuk ya da kötü" : `Filtre: ${done.size} / ${ids.length} hazır`}
+        >
+          {ids.length === 0 ? (
+            <i />
+          ) : (
+            [...ids].sort((a, b) => a - b).map(id => <i key={id} className={done.has(id) ? "ok" : ""} />)
+          )}
         </div>
       )}
 
